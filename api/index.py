@@ -5,6 +5,9 @@ Env vars (set in Vercel project settings):
     BOT_TOKEN        token from @BotFather
     OWNER_ID         your numeric Telegram user ID
     WEBHOOK_SECRET   random string; must match the secret_token used in setWebhook
+    GROUP_ID         (optional) id of a private supergroup with Topics enabled, e.g. -1001234567890.
+                     When set, every visitor gets their own topic in that group and you answer
+                     by simply typing inside the topic. When unset, the old private-chat mode is used.
     KV_REST_API_URL / KV_REST_API_TOKEN   (added automatically by Upstash Redis on Vercel;
     UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN are also accepted)
 """
@@ -20,6 +23,7 @@ from flask import Flask, request
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+GROUP_ID = int(os.environ.get("GROUP_ID") or 0)
 REDIS_URL = os.environ.get("KV_REST_API_URL") or os.environ.get("UPSTASH_REDIS_REST_URL")
 REDIS_TOKEN = os.environ.get("KV_REST_API_TOKEN") or os.environ.get("UPSTASH_REDIS_REST_TOKEN")
 
@@ -129,7 +133,65 @@ def label(uid) -> str:
     return f"{redis('GET', f'uname:{uid}') or 'Unknown'} ({uid})"
 
 
+# ---------- Topics mode helpers ----------
+def get_topic(uid: int):
+    value = redis("GET", f"topic:{uid}")
+    return int(value) if value else None
+
+
+def forget_topic(uid: int):
+    tid = get_topic(uid)
+    redis("DEL", f"topic:{uid}")
+    if tid:
+        redis("DEL", f"thread:{tid}")
+
+
+def ensure_topic(uid: int, title: str):
+    """Return the topic (thread) id for this visitor, creating it the first time."""
+    tid = get_topic(uid)
+    if tid:
+        return tid, False
+    res = tg("createForumTopic", chat_id=GROUP_ID, name=title[:120])
+    if not res.get("ok"):
+        return None, False
+    tid = res["result"]["message_thread_id"]
+    redis("SET", f"topic:{uid}", tid)
+    redis("SET", f"thread:{tid}", uid)
+    return tid, True
+
+
+def thread_user(msg: dict):
+    tid = msg.get("message_thread_id")
+    if not tid:
+        return None
+    value = redis("GET", f"thread:{tid}")
+    return int(value) if value else None
+
+
 # ---------- logic ----------
+def relay_to_topic(msg: dict, chat_id: int, name: str, handle: str, user_id):
+    """Topics mode: copy the visitor's message into their own topic. Returns True if delivered."""
+    title = f"{name}{handle}"
+    for attempt in range(2):
+        tid, is_new = ensure_topic(chat_id, title)
+        if not tid:
+            return False
+        if is_new:
+            tg("sendMessage", chat_id=GROUP_ID, message_thread_id=tid,
+               text=f"📩 New visitor\nName: {name}{handle}\nID: {user_id}\n"
+                    "Type in this topic to reply anonymously.")
+        copied = tg("copyMessage", chat_id=GROUP_ID, message_thread_id=tid,
+                    from_chat_id=chat_id, message_id=msg["message_id"])
+        if copied.get("ok"):
+            return True
+        # topic was probably deleted: forget it and create a fresh one once
+        if "thread" in (copied.get("description") or "").lower() and attempt == 0:
+            forget_topic(chat_id)
+            continue
+        return False
+    return False
+
+
 def handle_visitor(msg: dict):
     chat_id = msg["chat"]["id"]
 
@@ -148,36 +210,43 @@ def handle_visitor(msg: dict):
     name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")])) or "Unknown"
     handle = f" (@{user['username']})" if user.get("username") else ""
 
-    header = tg(
-        "sendMessage",
-        chat_id=OWNER_ID,
-        text=f"📩 From: {name}{handle}\nID: {user.get('id')}\n↩️ Reply to this or the message below.",
-    )
-    copied = tg(
-        "copyMessage",
-        chat_id=OWNER_ID,
-        from_chat_id=chat_id,
-        message_id=msg["message_id"],
-    )
+    if GROUP_ID:
+        delivered = relay_to_topic(msg, chat_id, name, handle, user.get("id"))
+    else:
+        header = tg(
+            "sendMessage",
+            chat_id=OWNER_ID,
+            text=f"📩 From: {name}{handle}\nID: {user.get('id')}\n↩️ Reply to this or the message below.",
+        )
+        copied = tg(
+            "copyMessage",
+            chat_id=OWNER_ID,
+            from_chat_id=chat_id,
+            message_id=msg["message_id"],
+        )
 
-    for res in (header, copied):
-        if res.get("ok"):
-            save_route(res["result"]["message_id"], chat_id, msg["message_id"])
+        for res in (header, copied):
+            if res.get("ok"):
+                save_route(res["result"]["message_id"], chat_id, msg["message_id"])
+        delivered = copied.get("ok")
 
     # Auto reply so the visitor knows the message arrived (only if it reached the owner)
-    if copied.get("ok") and should_send_waiting(chat_id):
+    if delivered and should_send_waiting(chat_id):
         tg("sendMessage", chat_id=chat_id, text=WAITING_MESSAGE,
            reply_parameters={"message_id": msg["message_id"], "allow_sending_without_reply": True})
 
 
 # ---------- owner-only commands ----------
 def target_user(msg: dict, args: list):
-    """User id from '/cmd <user_id>' or from replying to a relayed message."""
+    """User id from '/cmd <user_id>', from the current topic, or from replying to a relayed message."""
     if args:
         try:
             return int(args[0])
         except ValueError:
             return None
+    uid = thread_user(msg) if GROUP_ID else None
+    if uid:
+        return uid
     replied = msg.get("reply_to_message")
     if replied:
         route = get_route(replied["message_id"])
@@ -218,7 +287,7 @@ def cmd_ban(msg, args):
     chat = msg["chat"]["id"]
     uid = target_user(msg, args)
     if not uid:
-        say(chat, "Usage: /ban <user_id>, or reply to a relayed message.")
+        say(chat, "Usage: /ban <user_id>, use it inside a user's topic, or reply to a relayed message.")
         return
     if uid == OWNER_ID:
         say(chat, "You can't ban yourself.")
@@ -231,7 +300,7 @@ def cmd_unban(msg, args):
     chat = msg["chat"]["id"]
     uid = target_user(msg, args)
     if not uid:
-        say(chat, "Usage: /unban <user_id>, or reply to a relayed message.")
+        say(chat, "Usage: /unban <user_id>, use it inside a user's topic, or reply to a relayed message.")
         return
     if redis("SREM", "banned", uid):
         say(chat, f"Unbanned: {label(uid)}")
@@ -313,6 +382,27 @@ OWNER_CMDS = {
 }
 
 
+def deliver_owner_message(msg: dict, owner_chat: int, user_chat_id: int, quote_msg_id=None):
+    """Copy the owner's message to the visitor as the bot, then mark it with a thumbs up."""
+    params = dict(chat_id=user_chat_id, from_chat_id=owner_chat, message_id=msg["message_id"])
+    if quote_msg_id:
+        params["reply_parameters"] = {"message_id": quote_msg_id, "allow_sending_without_reply": True}
+    # copyMessage sends as the bot: no forward tag, nothing about the owner is exposed
+    res = tg("copyMessage", **params)
+    if res.get("ok"):
+        redis("SET", f"sent:{msg['message_id']}",
+              f"{user_chat_id}:{res['result']['message_id']}", "EX", ROUTE_TTL)
+        reset_waiting(user_chat_id)  # next message from them gets the waiting notice again
+        tg("setMessageReaction", chat_id=owner_chat, message_id=msg["message_id"],
+           reaction=[{"type": "emoji", "emoji": "👍"}])
+    else:
+        extra = {}
+        if msg.get("message_thread_id"):
+            extra["message_thread_id"] = msg["message_thread_id"]
+        tg("sendMessage", chat_id=owner_chat, **extra,
+           text=f"❌ Couldn't deliver: {res.get('description', 'unknown error')}")
+
+
 def handle_owner(msg: dict):
     owner_chat = msg["chat"]["id"]
 
@@ -337,23 +427,26 @@ def handle_owner(msg: dict):
         return
 
     user_chat_id, user_msg_id = route
-    # copyMessage sends as the bot: no forward tag, nothing about the owner is exposed
-    res = tg(
-        "copyMessage",
-        chat_id=user_chat_id,
-        from_chat_id=owner_chat,
-        message_id=msg["message_id"],
-        reply_parameters={"message_id": user_msg_id, "allow_sending_without_reply": True},
-    )
-    if res.get("ok"):
-        redis("SET", f"sent:{msg['message_id']}",
-              f"{user_chat_id}:{res['result']['message_id']}", "EX", ROUTE_TTL)
-        reset_waiting(user_chat_id)  # next message from them gets the waiting notice again
-        tg("setMessageReaction", chat_id=owner_chat, message_id=msg["message_id"],
-           reaction=[{"type": "emoji", "emoji": "👍"}])
-    else:
-        tg("sendMessage", chat_id=owner_chat,
-           text=f"❌ Couldn't deliver: {res.get('description', 'unknown error')}")
+    deliver_owner_message(msg, owner_chat, user_chat_id, user_msg_id)
+
+
+def handle_group(msg: dict):
+    """Topics mode: the owner types inside a visitor's topic and the bot relays it."""
+    if (msg.get("from") or {}).get("id") != OWNER_ID:
+        return  # only the owner can speak through the bot
+
+    text = msg.get("text", "") or ""
+    if text.startswith("/"):
+        parts = text.split()
+        handler = OWNER_CMDS.get(parts[0].split("@")[0].lower())
+        if handler:
+            handler(msg, parts[1:])
+        return
+
+    uid = thread_user(msg)
+    if not uid:
+        return  # General topic or an unknown topic: nothing to relay
+    deliver_owner_message(msg, msg["chat"]["id"], uid)
 
 
 @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
@@ -379,6 +472,8 @@ def webhook(path):
                 handle_owner(msg)
             else:
                 handle_visitor(msg)
+        elif msg and GROUP_ID and msg["chat"]["id"] == GROUP_ID:
+            handle_group(msg)
     except Exception:
         log.exception("Error handling update")
 
